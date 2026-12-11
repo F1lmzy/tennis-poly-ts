@@ -1,0 +1,15 @@
+# Virtualenv (rebuild from requirements.txt)
+.venv/
+
+# Raw audit trail: 138 MB, above GitHub's 100 MB per-file limit.
+# Regenerate with fetch_tennis_events.py --no-resume.
+data/tennis_events_raw.csv
+
+# Fetch checkpoint (resume state, machine-specific)
+.cache/state_*.json
+
+# Python noise
+__pycache__/
+*.py[cod]
+*.egg-info/
+.DS_Store

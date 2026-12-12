@@ -50,6 +50,7 @@ from typing import Any
 SCHEMA_VERSION = "3.1.0"
 NORMALIZER_VERSION = "normalize-3.1.0"
 VOID_PRICES = '["0.5", "0.5"]'
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Observed boundaries in Polymarket's payload coverage.
 MATCH_LAUNCH_DATE = "2025-08-24"      # head-to-head matches start appearing
@@ -66,6 +67,7 @@ TOURNAMENT_TOUR: dict[str, tuple[str, str]] = {
     "us open winner (m)": ("Grand Slam", "grandslam"),
     "us open winner (w)": ("Grand Slam", "grandslam"),
     "wimbledon": ("Grand Slam", "grandslam"),
+    "french open": ("Grand Slam", "grandslam"),
     "french open winner": ("Grand Slam", "grandslam"),
     "australian open": ("Grand Slam", "grandslam"),
     "laver cup": ("Exhibition", "exhibition"),
@@ -83,6 +85,7 @@ LEAGUE_TO_TOUR = {
     "atp": ("ATP Tour", "atp"),
     "wta": ("WTA Tour", "wta"),
     "itf": ("ITF", "itf"),
+    "utr": ("UTR", "utr"),
     "atp-doubles": ("ATP Doubles", "atp-doubles"),
     "wta-doubles": ("WTA Doubles", "wta-doubles"),
     "daviscup": ("Davis Cup", "daviscup"),
@@ -95,7 +98,7 @@ LEAGUE_TO_TOUR = {
 DOUBLES_LEAGUES = {"atp-doubles", "wta-doubles"}
 # the same person is often listed under several leagues (atp + daviscup + itf)
 LEAGUE_RANK = {"atp": 0, "wta": 0, "daviscup": 1, "bjkcup": 1, "challenger": 1,
-               "itf": 2, "atp-doubles": 3, "wta-doubles": 3}
+               "itf": 2, "utr": 2, "atp-doubles": 3, "wta-doubles": 3}
 
 NORMALIZED_FIELDS = [
     # identity / rejoin keys
@@ -213,6 +216,27 @@ EVENT_NAME_RE = re.compile(rf"\b({_NAME_SEQ})\b")
 BETWEEN_RE = re.compile(rf"\bbetween\s+({_NAME_SEQ})\s+and\s+({_NAME_SEQ})\b")
 
 _TEXT_FIELDS = ("description", "moneyline_description", "title", "moneyline_question")
+VS_RE = re.compile(r"\s+vs\.?\s+|\s+v\s+", re.I)
+DASH_SEP_RE = re.compile(r"\s+[–—-]\s+")
+
+
+def split_title(title: str) -> tuple[str, str]:
+    """Return (tournament, matchup) from 'Tournament: A vs[.] B' or 'Tournament – A vs[.] B'."""
+    if not title:
+        return "", ""
+    head, sep, tail = title.partition(":")
+    if sep and VS_RE.search(tail):
+        return head.strip(), tail.strip()
+    match = DASH_SEP_RE.search(title)
+    if match:
+        left, right = title[:match.start()].strip(), title[match.end():].strip()
+        if VS_RE.search(right) and not VS_RE.search(left):
+            return left, right
+        if VS_RE.search(left) and not VS_RE.search(right):
+            return right, left
+    if VS_RE.search(title):
+        return "", title.strip()
+    return title.strip(), ""
 
 
 def extract_event_names(row: dict[str, str]) -> set[str]:
@@ -581,10 +605,11 @@ class NameCanonicalizer:
 # per-row derivation
 # --------------------------------------------------------------------------- #
 def derive_tour(row: dict[str, str], dir_a: dict[str, Any] | None,
-                dir_b: dict[str, Any] | None) -> tuple[str, str, str]:
+                dir_b: dict[str, Any] | None, tournament: str = "") -> tuple[str, str, str]:
     if row.get("tour") and row.get("tour_id"):
         return row["tour"], row["tour_id"], "api"
-    mapped = TOURNAMENT_TOUR.get(str(row.get("tournament") or "").strip().lower())
+    tourn_name = tournament or str(row.get("tournament") or "")
+    mapped = TOURNAMENT_TOUR.get(tourn_name.strip().lower())
     if mapped:
         return mapped[0], mapped[1], "tournament_map"
     for candidate in (dir_a, dir_b):
@@ -679,7 +704,15 @@ def normalize_row(row: dict[str, str], directory: Directory, canonicalizer: Name
     pm_team_a, _ = attribute("a", "pm_team_id")
     pm_team_b, _ = attribute("b", "pm_team_id")
 
-    tour, tour_id, tour_source = derive_tour(row, dir_a, dir_b)
+    league = str(row.get("tournament_league") or "").strip()
+    if league:
+        tournament = league
+        tournament_source = "api"
+    else:
+        tournament = split_title(str(row.get("title") or ""))[0]
+        tournament_source = "title" if tournament else "none"
+
+    tour, tour_id, tour_source = derive_tour(row, dir_a, dir_b, tournament)
 
     # ---- participant name canonicalisation -------------------------------- #
     player_a = str(row.get("player_a") or "")
@@ -745,14 +778,6 @@ def normalize_row(row: dict[str, str], directory: Directory, canonicalizer: Name
     has_moneyline = bool(row.get("moneyline_outcomes"))
     if has_moneyline and "moneyline" not in market_types:
         market_types = sorted(set(market_types) | {"moneyline"})
-
-    tournament = str(row.get("tournament") or "")
-    if row.get("tournament_league"):
-        tournament_source = "api"
-    elif tournament:
-        tournament_source = "title"
-    else:
-        tournament_source = "none"
 
     return {
         "record_key": row.get("record_key") or f"pm:{row.get('event_id')}",
@@ -850,10 +875,10 @@ def build_canonicalizer(raw_rows: list[dict[str, str]], directory: Directory) ->
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--raw", default="data/tennis_events_raw.csv")
-    parser.add_argument("--directory", default=".cache/teams_directory.json")
-    parser.add_argument("--out", default="tennis_events_normalized.csv")
-    parser.add_argument("--parquet", default="tennis_events_normalized.parquet")
+    parser.add_argument("--raw", default=str(REPO_ROOT / "data/raw/tennis_events_raw.csv"))
+    parser.add_argument("--directory", default=str(REPO_ROOT / ".cache/teams_directory.json"))
+    parser.add_argument("--out", default="", help="optional CSV output path")
+    parser.add_argument("--parquet", default=str(REPO_ROOT / "data/processed/tennis_events_normalized.parquet"))
     parser.add_argument("--no-directory-backfill", dest="backfill", action="store_false")
     parser.add_argument("--no-name-canonicalisation", dest="canonicalise", action="store_false")
     parser.add_argument("--keep-non-moneyline", dest="moneyline_only", action="store_false",
@@ -888,13 +913,14 @@ def main(argv: list[str] | None = None) -> int:
     out_rows = [normalize_row(row, directory, canonicalizer, args.backfill, args.canonicalise)
                 for row in raw_rows]
 
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=NORMALIZED_FIELDS, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(out_rows)
-    print(f"CSV -> {out_path}")
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=NORMALIZED_FIELDS, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(out_rows)
+        print(f"CSV -> {out_path}")
 
     import pandas as pd
 
@@ -906,6 +932,7 @@ def main(argv: list[str] | None = None) -> int:
     for column in STRING_FIELDS:
         frame[column] = frame[column].fillna("").astype("string")
     parquet_path = Path(args.parquet)
+    parquet_path.parent.mkdir(parents=True, exist_ok=True)
     frame.to_parquet(parquet_path, engine="pyarrow", index=False)
     print(f"Parquet -> {parquet_path}")
 

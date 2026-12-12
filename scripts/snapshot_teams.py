@@ -24,12 +24,14 @@ import requests
 
 GAMMA = "https://gamma-api.polymarket.com"
 USER_AGENT = "tennis-data-collector/1.0 (+https://polymarket.com)"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Tennis leagues exposed by GET /sports (tag 864). Doubles leagues are separate.
 TENNIS_LEAGUES = [
     "atp",
     "wta",
     "itf",
+    "utr",
     "atp-doubles",
     "wta-doubles",
     "daviscup",
@@ -74,8 +76,8 @@ def fetch_league(session: requests.Session, league: str, page: int = 100,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--out", default="teams_directory.json", help="JSON output path")
-    parser.add_argument("--csv", default="teams_directory.csv", help="CSV output path")
+    parser.add_argument("--out", default=str(REPO_ROOT / ".cache/teams_directory.json"), help="JSON output path")
+    parser.add_argument("--csv", default="", help="optional CSV output path")
     parser.add_argument("--leagues", default=",".join(TENNIS_LEAGUES))
     args = parser.parse_args(argv)
 
@@ -99,13 +101,14 @@ def main(argv: list[str] | None = None) -> int:
     out_path.write_text(json.dumps(records, indent=1))
     print(f"\n{len(records):,} records -> {out_path}")
 
-    csv_path = Path(args.csv)
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(csv_path, "w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=KEEP, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(records)
-    print(f"CSV view -> {csv_path}")
+    if args.csv:
+        csv_path = Path(args.csv)
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(csv_path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=KEEP, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(records)
+        print(f"CSV view -> {csv_path}")
     return 0
 
 

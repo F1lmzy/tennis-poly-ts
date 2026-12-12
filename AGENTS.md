@@ -22,26 +22,37 @@ the code exists to reconcile those eras without inventing data.
 
 | | |
 |---|---|
-| Output | `tennis_events_normalized.csv` + `.parquet` |
-| Shape | **42,109 rows × 72 columns** |
-| Date range | 2024-01-28 → 2026-10-09 |
+| Output | `data/processed/tennis_events_normalized.parquet` |
+| Shape | **62,977 rows × 72 columns** |
+| Date range | 2024-01-28 → 2026-12-11 |
 | `schema_version` | `3.1.0` |
 | `normalizer_version` | `normalize-3.1.0` |
 | Scope | moneyline (head-to-head) events only; outrights dropped |
-| Distinct players | 9,554 · Tournaments 1,417 |
+| Distinct players | 12,491 · Tournaments 1,152 |
 | `condition_id` coverage | **100%** |
-| Players with `abbr` / `country` | 93.2% / 61.3% |
+| Players with `abbr` / `country` | 97.5% / 50.8% |
 
 | Path | Role |
 |---|---|
-| `snapshot_teams.py` | `/teams` player directory snapshot → `.cache/teams_directory.json` |
-| `fetch_tennis_events.py` | enumerate + hydrate + extract → `data/tennis_events_raw.csv` |
-| `normalize_tennis_events.py` | filter + reconcile + provenance → final CSV/Parquet |
-| `data/tennis_events_raw.csv` | 138 MB superset, all 42,384 events incl. outrights — **audit trail, do not hand-edit** |
-| `tennis_events_normalized.{csv,parquet}` | canonical output |
-| `.cache/event_ids_tennis_closed.json` | enumerated event ids (42,384) |
-| `.cache/teams_directory.json` | 8,159 player records |
+| `scripts/snapshot_teams.py` | `/teams` player directory snapshot → `.cache/teams_directory.json` |
+| `scripts/fetch_tennis_events.py` | enumerate + hydrate + extract → `data/raw/tennis_events_raw.csv` |
+| `scripts/normalize_tennis_events.py` | filter + reconcile + provenance → `data/processed/tennis_events_normalized.parquet` |
+| `data/raw/tennis_events_raw.csv` | 204 MB superset, all 63,269 events incl. outrights — **audit trail, do not hand-edit** |
+| `data/processed/tennis_events_normalized.parquet` | canonical output |
+| `scripts/fetch_trade_history.py` | Data API v2 `/v2/trades` tick fetcher → `data/raw/trades/` + `data/processed/tennis_trade_coverage.parquet` |
+| `scripts/build_price_bars.py` | month-streaming OHLCV/VWAP + wide odds series builder |
+| `data/raw/trades/year=*/month=*/part-0.parquet` | 859 MB partitioned raw ticks (17,801,514 trades across 27 months, gitignored) |
+| `data/processed/tennis_trade_coverage.parquet` | 6.8 MB audit table (62,977 rows; 55,414 traded, 0 truncated, 0 errors) |
+| `data/processed/tennis_price_bars.parquet` | 100 MB long OHLCV+VWAP bars (`5m`: 2,761,078 + `1h`: 847,902 = 3,608,980 rows) |
+| `data/processed/tennis_event_series.parquet` | 71 MB wide side-by-side odds series (`5m`: 2,041,886 + `1h`: 575,463 = 2,617,349 rows) |
+| `scripts/fetch_external_tennis.py` | downloads public Sackmann / TML / `tennis-data.co.uk` / Tennis Abstract Elo / WTA API → `.cache/external/` |
+| `scripts/enrich_tennis_data.py` | joins external player bios, Elo, rankings, match stats, and sportsbook odds with provenance |
+| `data/processed/tennis_players.parquet` | 674 KB player dimension table (9,553 singles players; 66.1% bio matched, 95–99% match-weighted on ATP/WTA/GS) |
+| `data/processed/tennis_match_enrichment.parquet` | 1.5 MB match enrichment (62,977 rows; 12,859 enriched: 6,460 `tennis-data.co.uk` + 10,214 Sackmann, 5,778 Betfair / 1,486 Pinnacle odds, 9,940 serve box scores) |
+| `.cache/event_ids_tennis_closed.json` | enumerated event ids (63,269) |
+| `.cache/teams_directory.json` | 12,913 player records |
 | `.cache/state_tennis_events_raw.json` | fetch batch checkpoint (resume) |
+| `.cache/trades_checkpoint.sqlite` | resumable trade backfill checkpoint |
 
 > These figures are a **snapshot**. Re-run the snippet below after any pipeline
 > change — stale numbers here are the easiest way to mislead a future agent.
@@ -49,7 +60,7 @@ the code exists to reconcile those eras without inventing data.
 ```bash
 .venv/bin/python - <<'PY'
 import pandas as pd
-df = pd.read_parquet('tennis_events_normalized.parquet')
+df = pd.read_parquet('data/processed/tennis_events_normalized.parquet')
 print('shape      ', df.shape)
 print('dates      ', df.event_date.min(), '->', df.event_date.max())
 print('versions   ', df.schema_version.iloc[0], '/', df.normalizer_version.iloc[0])
@@ -93,15 +104,15 @@ load-bearing; each was added after a real defect (see §8).
 ## 4. Architecture / data flow
 
 ```
-snapshot_teams.py  ──►  .cache/teams_directory.json      (8,159 players)
+snapshot_teams.py  ──►  .cache/teams_directory.json      (12,913 players)
                               │
 fetch_tennis_events.py        │
-  1. /events/keyset  ─────────┼──► 42,384 event ids      (.cache/event_ids_*.json)
+  1. /events/keyset  ─────────┼──► 63,269 event ids      (.cache/event_ids_*.json)
   2. /events?id=..   ─────────┤    batched hydration (100/req)
   3. extract_row()   ─────────┴──► data/tennis_events_raw.csv   (72 col superset)
                                           │
 normalize_tennis_events.py                │
-  A. drop non-moneyline  ─────────────────┤  42,384 → 42,109
+  A. drop non-moneyline  ─────────────────┤  63,269 → 62,977
   B. classify (event_type, status, era)   │
   C. derive tour / tournament             │
   D. directory back-fill (abbr, country)  │
@@ -122,15 +133,19 @@ uv venv .venv --python 3.14
 uv pip install --python .venv/bin/python -r requirements.txt
 
 # full rebuild
-.venv/bin/python snapshot_teams.py                        # ~80 req,  ~40s
-.venv/bin/python fetch_tennis_events.py                   # 424 req, ~5min
-.venv/bin/python normalize_tennis_events.py               # no network, seconds
+.venv/bin/python scripts/snapshot_teams.py                # ~80 req,  ~40s
+.venv/bin/python scripts/fetch_tennis_events.py           # 633 req, ~35min
+.venv/bin/python scripts/normalize_tennis_events.py       # no network, seconds
+.venv/bin/python scripts/fetch_trade_history.py           # ~21k req, ~47min (resumable)
+.venv/bin/python scripts/build_price_bars.py              # no network, ~30s
+.venv/bin/python scripts/fetch_external_tennis.py         # downloads public tennis sources, ~35s
+.venv/bin/python scripts/enrich_tennis_data.py            # no network, ~45s
 
 # iterate on normalisation only (the common case — no refetch)
-.venv/bin/python normalize_tennis_events.py
+.venv/bin/python scripts/normalize_tennis_events.py
 
-# re-extract after changing fetch_tennis_events.py
-.venv/bin/python fetch_tennis_events.py --no-resume       # --no-resume is REQUIRED
+# re-extract after changing scripts/fetch_tennis_events.py
+.venv/bin/python scripts/fetch_tennis_events.py --no-resume  # --no-resume is REQUIRED
 ```
 
 Useful flags:
@@ -157,8 +172,8 @@ Always pass `--no-resume` after editing the extractor.
 
 | Column | Endpoint |
 |---|---|
-| `condition_id` | `https://data-api.polymarket.com/trades?market=<id>` — works for every era |
-| `clob_token_id_a/b` | `https://clob.polymarket.com/prices-history?market=<token>` |
+| `condition_id` | `https://data-api.polymarket.com/v2/trades?condition=<id>` — cursor-paginated, up to 20 comma-separated conditions per request |
+| `clob_token_id_a/b` | `https://data-api.polymarket.com/v2/prices-history?token_id=<token>` (5m for last ~21d, 3h–12h for older matches) |
 | `event_id` / `record_key` | `https://gamma-api.polymarket.com/events/{id}` |
 
 `clob_token_id_a` is aligned to `player_a` (both are outcome index 0).
@@ -192,17 +207,21 @@ Full column dictionary: `README.md` §"What's in the data".
 3. **`limit` is capped at 100** on `/events`, `/events/keyset` and `/teams`
    regardless of the value passed.
 4. **`/teams` is the player directory** and is fully enumerable per league:
-   atp 1361 · wta 759 · itf 3775 · atp-doubles 1483 · wta-doubles 739 ·
-   daviscup 42. `bjkcup`/`wimbledon` return 0. It contains *no* rallies or
+   atp 1700 · wta 815 · itf 6828 · utr 630 · atp-doubles 2013 · wta-doubles 877 ·
+   daviscup 50. `bjkcup`/`wimbledon` return 0. It contains *no* rallies or
    history — only identity attributes.
 5. **`description` is the name-ground-truth.** The moneyline description states
    the resolution criteria and names the exact player
    (`"...between Rada Zolotareva and Jana Kovackova..."`). It is more
    authoritative than any global surname index and is required for step E.
-6. **CLOB `/prices-history` returns 0 points for closed markets** (only the
-   current day returns data). Historical prices must come from
-   `data-api /trades`. Updating this assumption is a real research task, not a
-   flag flip.
+6. **Legacy v1 CLOB/Data API endpoints are HTTP 410 Gone** (`clob.polymarket.com/prices-history`
+   and `data-api.polymarket.com/trades`). Use Data API v2:
+   - `GET /v2/trades?condition=<id1,id2,...>&limit=1000&cursor=<next_cursor>` (max 20
+     comma-separated conditions, no offset cap, full tick fidelity across all eras).
+   - `GET /v2/prices-history?token_id=<token>` returns 5m buckets only for the last ~21 days
+     and downsamples older matches to 3h–12h buckets.
+   - Upstream `/v2/trades` occasionally emits corrupt `price > 1` dust fills (2 out of 17.8M ticks);
+     keep raw ticks untouched in `data/trades/` and filter `price.between(0, 1)` in `build_price_bars.py`.
 7. A `User-Agent` header is required; bare `urllib` gets HTTP 403.
 
 ---
@@ -223,6 +242,7 @@ Each of these shipped at some point and produced wrong data.
 | **Single-token names shadowing** (`Cerundolo` left unresolved) | single-token directory names polluted the "already a full name" set | only multi-token names count as full names |
 | **abbr tier overriding the event text** | tier order put the slug first | event text is **tier 0**; the slug is tier 1 |
 | **`Rada Zolotareva` reverted to `Anastasia`** | "prefer the pool spelling" tie-break fired on *different people* | gate the tie-break on `same_person_variant` (given-name similarity ≥ 0.7) |
+| **1,416 matchup titles leaked into `tournament`** (`"UTR: A vs. B"`, `"ATP Toronto – A vs. B"`) | `_split_title` checked literal `" vs "` and `:` only | split on `:` or spaced dash (`–`/`—`/`-`) using `VS_RE` in both fetcher and normaliser |
 
 ---
 
@@ -231,7 +251,7 @@ Each of these shipped at some point and produced wrong data.
 ```bash
 .venv/bin/python - <<'PY'
 import json, pandas as pd
-df = pd.read_parquet('tennis_events_normalized.parquet')
+df = pd.read_parquet('data/processed/tennis_events_normalized.parquet')
 
 # invariants
 assert df.event_type.eq('match').all(),            'non-moneyline rows present'
@@ -249,7 +269,7 @@ assert df.apply(lambda r: r.winner in json.loads(r.moneyline_outcomes)
                 if r.winner else True, axis=1).all(),               'winner not in outcomes'
 
 # post-boundary rows must be untouched (compare against the raw export)
-raw = pd.read_csv('data/tennis_events_raw.csv', dtype=str, keep_default_na=False)
+raw = pd.read_csv('data/raw/tennis_events_raw.csv', dtype=str, keep_default_na=False)
 post = df[df.event_date >= '2026-02-26'].merge(
     raw[['event_id','player_a','player_b']], on='event_id', suffixes=('','_r'))
 assert (post.player_a == post.player_a_r).all(), 'post-boundary player_a changed'
@@ -303,9 +323,8 @@ and must not reduce `player_*_name_source` coverage.
   way to close the last few rather than loosening fuzzy matching.
 - **`liquidity` / `volume_24hr`** are live-only fields, near-empty for closed
   events. Do not treat them as meaningful history.
-- **Historical price reconstruction** from `data-api /trades` is not implemented.
-  A grounded implementation plan (verified endpoint behaviour, schema, fetch
-  strategy, validation) is in **`PLAN-timeseries.md`** — read it before starting.
+- **Historical price reconstruction** is implemented via `fetch_trade_history.py`
+  and `build_price_bars.py` (migrated to Data API v2 `/v2/trades`; see §2 and §7).
 - **No git repo.** Consider `git init` so future changes have real history
   instead of relying on this document. Until then, §13 is the change log.
 
@@ -316,7 +335,7 @@ and must not reduce `player_*_name_source` coverage.
 - Python **3.14**, managed with `uv` (system Python is externally managed —
   plain `pip install` fails with PEP 668).
 - `requirements.txt`: `requests`, `pandas`, `pyarrow` (Parquet engine).
-- `tennis_events_raw.csv` is 138 MB and the Parquet 19 MB; mind context and disk
+- `tennis_events_raw.csv` is 204 MB and the Parquet 27 MB; mind context and disk
   when reading whole files. Prefer the Parquet with `pandas` over the CSV.
 
 ---

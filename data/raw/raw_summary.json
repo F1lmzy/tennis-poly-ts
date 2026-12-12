@@ -1,0 +1,18 @@
+{
+  "rows": 63269,
+  "matches": 63127,
+  "futures": 142,
+  "with_winner": 61418,
+  "tours": {
+    "(unknown)": 539,
+    "WTA Tour": 6822,
+    "ATP Tour": 14490,
+    "College Football": 2,
+    "WTA Doubles": 1182,
+    "ITF": 36316,
+    "ATP Doubles": 2992,
+    "Davis Cup": 40,
+    "UTR": 886
+  },
+  "generated_at": "2026-12-11T14:36:28.641339+00:00"
+}

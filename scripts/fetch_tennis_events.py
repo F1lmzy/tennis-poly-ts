@@ -40,6 +40,7 @@ import requests
 
 GAMMA = "https://gamma-api.polymarket.com"
 EVENT_URL = "https://polymarket.com/event/{slug}"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 USER_AGENT = "tennis-data-collector/1.0 (+https://polymarket.com)"
 SESSION = requests.Session()
@@ -136,6 +137,7 @@ CSV_FIELDS = [
 
 # Head-to-head separators appear as "vs", "vs." and "v" across eras.
 VS_RE = re.compile(r"\s+vs\.?\s+|\s+v\s+", re.I)
+DASH_SEP_RE = re.compile(r"\s+[–—-]\s+")
 
 SLUG_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})$")
 FLAG_RE = re.compile(r"country-flags/([a-z]{2,3})\.png", re.I)
@@ -308,13 +310,20 @@ def _resolved_futures_winner(event: dict[str, Any]) -> tuple[str, str]:
 
 
 def _split_title(title: str) -> tuple[str, str]:
-    """Return (tournament, matchup) from 'Tournament: Player A vs Player B'."""
+    """Return (tournament, matchup) from 'Tournament: A vs B' or 'Tournament – A vs B'."""
     if not title:
         return "", ""
     head, sep, tail = title.partition(":")
-    if sep and " vs " in tail:
+    if sep and VS_RE.search(tail):
         return head.strip(), tail.strip()
-    if " vs " in title:
+    match = DASH_SEP_RE.search(title)
+    if match:
+        left, right = title[:match.start()].strip(), title[match.end():].strip()
+        if VS_RE.search(right) and not VS_RE.search(left):
+            return left, right
+        if VS_RE.search(left) and not VS_RE.search(right):
+            return right, left
+    if VS_RE.search(title):
         return "", title.strip()
     return title.strip(), ""
 
@@ -635,7 +644,9 @@ def run(args: argparse.Namespace) -> int:
     summary.report()
     print(f"\nCSV written to {out_path}")
     if args.summary_json:
-        Path(args.summary_json).write_text(json.dumps(
+        summary_path = Path(args.summary_json).expanduser()
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(json.dumps(
             {"rows": summary.rows, "matches": summary.matches, "futures": summary.futures,
              "with_winner": summary.winners, "tours": summary.tours,
              "generated_at": datetime.now(timezone.utc).isoformat()}, indent=2))
@@ -663,7 +674,7 @@ def print_summary(csv_path: Path) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--out", default="data/tennis_events_raw.csv",
+    parser.add_argument("--out", default=str(REPO_ROOT / "data/raw/tennis_events_raw.csv"),
                         help="output CSV path (raw superset from Gamma)")
     parser.add_argument("--tag", default="tennis", help="Gamma tag slug to enumerate")
     parser.add_argument("--all", action="store_true",
@@ -672,11 +683,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch-size", type=int, default=100, help="events per hydration request")
     parser.add_argument("--workers", type=int, default=4, help="parallel hydration requests")
     parser.add_argument("--sleep", type=float, default=0.1, help="seconds between requests")
-    parser.add_argument("--cache-dir", default=".cache", help="directory for id/state caches")
+    parser.add_argument("--cache-dir", default=str(REPO_ROOT / ".cache"), help="directory for id/state caches")
     parser.add_argument("--refresh-ids", action="store_true", help="re-enumerate the id cache")
     parser.add_argument("--no-resume", dest="resume", action="store_false",
                         help="ignore previous state and start a fresh CSV")
-    parser.add_argument("--summary-json", default="", help="also write a JSON summary file")
+    parser.add_argument("--summary-json", default=str(REPO_ROOT / "data/raw/raw_summary.json"),
+                        help="also write a JSON summary file")
     parser.add_argument("--summary", action="store_true",
                         help="just describe an existing CSV and exit")
     return parser

@@ -1,229 +1,177 @@
 # Polymarket Tennis Dataset
 
-**Every tennis match Polymarket has ever listed, cleaned into one analysis-ready table.**
-
-Polymarket publishes tennis markets through its Gamma API, but the raw data is
-awkward to analyse: it is paginated in a way that hides everything past ~5,000
-events, the shape of the records has changed several times since 2024, and older
-rows store player surnames where newer rows store full names.
-
-This project solves that. It collects every event, reconciles the old and new
-formats, and writes a single table you can load directly — with a record of
-where each value came from, so you know what to trust.
-
----
-
-## What you get
-
-| | |
-|---|---|
-| **42,109 matches** | 2024-01-28 → 2026-10-09 |
-| **72 columns** | matchups, players, tournaments, dates, winners, volume, on-chain IDs |
-| **9,554 players** | 1,417 tournaments — ATP, WTA, ITF, doubles, Grand Slams, Davis Cup |
-| **CSV + Parquet** | `tennis_events_normalized.csv` / `.parquet` |
-| **100% on-chain IDs** | every row can be joined back to Polymarket for historical trades |
-
-Only **head-to-head matches** are included. Tournament-winner markets
-("Who will win Wimbledon?") are excluded, because they aren't matches.
-
----
-
-## Why you'd use it
-
-- **Analyse tennis markets** without writing a scraper or fighting pagination.
-- **Backtest strategies** against resolved outcomes and trading volume.
-- **Retrieve historical prices** for any match using the on-chain IDs included
-  on every row.
-- **Join to your own data** via stable keys (`record_key`, `condition_id`) that
-  don't change between runs.
-
----
-
-## Quick start
+Load the Parquet tables now, or open the interactive marimo explorer:
 
 ```bash
-uv venv .venv --python 3.14
-uv pip install --python .venv/bin/python -r requirements.txt
-
-# rebuild everything from scratch (~6 minutes; needs network)
-.venv/bin/python snapshot_teams.py          # player directory
-.venv/bin/python fetch_tennis_events.py     # collect all events
-.venv/bin/python normalize_tennis_events.py # clean + write CSV/Parquet
+.venv/bin/marimo edit notebooks/explore_tennis.py --mcp --no-token --port 2718
 ```
-
-To use the data you don't need to run anything — just load the Parquet:
 
 ```python
 import pandas as pd
 
-df = pd.read_parquet("tennis_events_normalized.parquet")
-
-# most recent resolved matches
-df[df.status == "resolved"].sort_values("event_date").tail()
-
-# every match a player featured in
-df[(df.player_a == "Jannik Sinner") | (df.player_b == "Jannik Sinner")]
+events = pd.read_parquet("data/processed/tennis_events_normalized.parquet")
+series = pd.read_parquet("data/processed/tennis_event_series.parquet")
+players = pd.read_parquet("data/processed/tennis_players.parquet")
+enrichment = pd.read_parquet("data/processed/tennis_match_enrichment.parquet")
 ```
 
----
-
-## What's in the data
-
-The most useful columns, grouped. The full list of 72 is in the Parquet schema.
-
-### Identify a match
-
-| Column | Example |
-|---|---|
-| `record_key` | `pm:1156898` — stable ID for this row |
-| `event_id`, `event_slug`, `event_url` | Gamma ID, slug, and a link back to Polymarket |
-| `event_date` | `2026-10-09` |
-| `start_time_utc` | `2026-10-09T16:00:00Z` |
-| `status` | `resolved` or `void` (see caveats) |
-| `tournament` | `W35 Las Vegas, NV` |
-| `tour` | `ITF`, `ATP Tour`, `WTA Tour`, `Grand Slam`, … |
-
-### Who played
-
-| Column | Example |
-|---|---|
-| `matchup` | `Emma Kamper vs Diletta Cherubini` |
-| `player_a`, `player_b` | `Emma Kamper`, `Diletta Cherubini` |
-| `player_a_abbr`, `player_b_abbr` | `kamper1`, `cherub1` |
-| `player_a_country`, `player_b_country` | `usa`, `ita` |
-| `winner`, `loser`, `winner_price` | `Emma Kamper`, `Diletta Cherubini`, `1` |
-| `is_doubles` | `False` — doubles pairs are kept as one value: `Cabral/Miedler` |
-
-### Market activity
-
-| Column | Example |
-|---|---|
-| `volume` | total traded, in USD |
-| `volume_1wk`, `volume_1mo` | trailing volume |
-| `moneyline_outcomes`, `moneyline_prices` | `["Emma Kamper", "Diletta Cherubini"]`, `["1", "0"]` |
-| `market_count`, `market_types` | how many markets the event had, and their types |
-
-### Re-query Polymarket later
-
-| Column | Use |
-|---|---|
-| `condition_id` | `data-api.polymarket.com/trades?market=<id>` |
-| `clob_token_id_a` / `_b` | CLOB price history |
-| `event_id` | `gamma-api.polymarket.com/events/<id>` |
+Time to first query: under 10 seconds. Polymarket serves all market data publicly without an API key.
 
 ---
 
-## How much to trust each value
+## Tables ready on disk
 
-Polymarket's older records are incomplete. Rather than silently filling gaps or
-leaving you guessing, every recoverable value carries a companion `*_source`
-column saying where it came from.
+All tables in `data/processed/` cover `2024-01-28` through `2026-12-11` and join on `event_id` or `player_name`.
 
-| `player_a_name_source` | Meaning |
-|---|---|
-| `original` | already a full name — nothing needed |
-| `canonical_event_text` | expanded using the event's own description — most reliable |
-| `canonical_abbr` | matched via Polymarket's player slug |
-| `canonical_surname` | inferred from surname only — plausible, lower confidence |
-| *(any)* | **never** `unresolved`: all 8,090 pre-2026 name slots are resolved |
+| Table (`data/processed/`) | Rows | Size | Contents |
+|---|---:|---:|---|
+| `tennis_events_normalized.parquet` | 62,977 | 28 MB | Head-to-head matches, winners, volume, on-chain IDs (72 columns) |
+| `tennis_event_series.parquet` | 2,617,349 | 60 MB | Wide `5m` and `1h` odds series (`price_a`, `price_b`, `implied_b`) |
+| `tennis_price_bars.parquet` | 3,608,980 | 87 MB | Long `5m` and `1h` OHLCV and VWAP bars per outcome token |
+| `tennis_trade_coverage.parquet` | 62,977 | 6.8 MB | Per-event trade audit (`55,414` traded, `0` truncated, `0` errors) |
+| `tennis_players.parquet` | 9,553 | 675 KB | Singles player bios, rankings, and surface Elo |
+| `tennis_match_enrichment.parquet` | 62,977 | 1.5 MB | Surface, round, scores, serve stats, Pinnacle and Betfair odds |
 
-| `player_a_abbr_source` | Meaning |
-|---|---|
-| `event.teams` | came with the event |
-| `directory_exact` | matched exactly in the player directory |
-| `directory_surname` | matched by surname — plausible, lower confidence |
-| `unavailable` | not recoverable — left empty rather than guessed |
+Raw audit trails live in `data/raw/` (gitignored):
 
-**Coverage at a glance:** player names are complete; abbreviations 93%,
-countries 61%. Country is lower because Polymarket stores unknown nationalities
-as a literal "unknown" flag — `player_a_country_source` distinguishes
-"couldn't find it" from "unknown upstream".
+- `data/raw/trades/year=YYYY/month=MM/part-0.parquet` (859 MB): 17,801,514 raw fills across 27 months.
+- `data/raw/tennis_events_raw.csv` (204 MB): Raw Gamma API export of all 63,269 events, including outrights.
+- `data/raw/raw_summary.json`: Summary counts from the latest raw event fetch.
 
-### Filtering on provenance
+---
+
+## Install the environment
+
+Time: about 1 minute. Requires Python 3.14 and `uv`.
+
+1. Create the virtual environment:
+   ```bash
+   uv venv .venv --python 3.14
+   ```
+2. Install the dependencies (`requests`, `pandas`, `pyarrow`, `marimo[mcp]`, `openpyxl`):
+   ```bash
+   uv pip install --python .venv/bin/python -r requirements.txt
+   ```
+
+---
+
+## Common queries
+
+### Filter matches and join odds
 
 ```python
 import pandas as pd
-df = pd.read_parquet("tennis_events_normalized.parquet")
 
-# strict analysis: drop inferred values
-df = df[df.player_a_abbr_source != "directory_surname"]
+events = pd.read_parquet("data/processed/tennis_events_normalized.parquet")
+series = pd.read_parquet("data/processed/tennis_event_series.parquet")
 
-# country only where it's genuinely known
-df = df[df.player_a_country_source != "unavailable"]
+resolved = events[events.status == "resolved"]
+sinner = resolved[(resolved.player_a == "Jannik Sinner") | (resolved.player_b == "Jannik Sinner")]
+eid = sinner.sort_values("event_date").iloc[-1].event_id
+odds_5m = series[(series.event_id == eid) & (series.granularity == "5m")]
 ```
 
-Player *names* need no filtering — every slot is resolved, so
-`player_a_name_source` is only useful for auditing how a name was derived.
+### Filter on provenance
+
+Every recoverable column carries a `*_source` column. Filter on provenance instead of guessing.
+
+```python
+events = pd.read_parquet("data/processed/tennis_events_normalized.parquet")
+
+# Keep only high-confidence abbreviations and known nationalities
+strict = events[
+    (events.player_a_abbr_source != "directory_surname")
+    & (events.player_a_country_source != "unavailable")
+]
+```
+
+### Compare Polymarket odds against sportsbook closing lines
+
+```python
+events = pd.read_parquet("data/processed/tennis_events_normalized.parquet")
+enr = pd.read_parquet("data/processed/tennis_match_enrichment.parquet")
+
+bench = events.merge(enr, on=["event_id", "record_key"])
+bench = bench[bench.betfair_prob_a.notna()]  # 5,778 matches (1,486 with Pinnacle)
+```
 
 ---
 
-## Getting historical prices
+## Rebuild the data
 
-`condition_id` is the key that keeps working. Verified on the oldest rows:
+Run commands from the repository root. All fetchers write checkpoints and resume after interruption.
+
+### Stage 1: Events and player directory (~36 minutes total)
+
+1. Snapshot the Polymarket `/teams` directory (~40 seconds):
+   ```bash
+   .venv/bin/python scripts/snapshot_teams.py
+   ```
+2. Fetch all closed tennis events from Gamma (~35 minutes):
+   ```bash
+   .venv/bin/python scripts/fetch_tennis_events.py --refresh-ids --no-resume
+   ```
+3. Normalize events into Parquet (~15 seconds, no network):
+   ```bash
+   .venv/bin/python scripts/normalize_tennis_events.py
+   ```
+
+### Stage 2: Historical odds time series (~48 minutes total)
+
+1. Fetch raw fills from Data API v2 `/v2/trades` (~47 minutes; resumes from `.cache/trades_checkpoint.sqlite`):
+   ```bash
+   .venv/bin/python scripts/fetch_trade_history.py
+   ```
+2. Aggregate `5m` and `1h` bars and wide event series (~30 seconds, no network):
+   ```bash
+   .venv/bin/python scripts/build_price_bars.py
+   ```
+
+### Stage 3: External player and match enrichment (~80 seconds total)
+
+1. Download public tennis datasets into `.cache/external/` (~35 seconds):
+   ```bash
+   .venv/bin/python scripts/fetch_external_tennis.py
+   ```
+2. Build `tennis_players.parquet` and `tennis_match_enrichment.parquet` (~45 seconds, no network):
+   ```bash
+   .venv/bin/python scripts/enrich_tennis_data.py
+   ```
+
+---
+
+## Key caveats
+
+Read these five facts before you model or backtest:
+
+1. **The match table excludes outrights.** It keeps only head-to-head moneyline markets (`62,977` rows, `100%` `condition_id` coverage).
+2. **`void` matches stay in the table.** Filter out `1,819` cancelled or unresolved matches with `events[events.status == "resolved"]`.
+3. **Player names switch format on `2026-02-26`.** The normalizer expands all `8,090` earlier surname slots (`0` unresolved). Post-boundary rows stay unchanged.
+4. **Live-only fields stay empty on closed rows.** Do not use `liquidity` or `volume_24hr` as historical signals.
+5. **External match box scores stop before December.** `tennis-data.co.uk` covers ATP and WTA through `2026-11-22`. Sackmann Archive covers all tiers through `2026-06-08`.
+
+Additional notes on keys and APIs:
+
+- **Join keys:** Query `https://data-api.polymarket.com/v2/trades?condition=<id>` with `condition_id` (up to 20 IDs per request). Legacy v1 endpoints return `HTTP 410`.
+- **Non-player names:** Doubles pairs (`Cabral/Miedler`), Davis Cup countries (`Spain`), and two mis-tagged college games stay untouched.
+- **Country coverage:** `97.5%` of rows contain `player_a_abbr`. `50.8%` contain `player_a_country` because Polymarket stores an unknown flag on many ITF rows.
+
+---
+
+## Repository layout
+
+- `data/processed/`: Canonical Parquet tables ready for analysis.
+- `data/raw/`: Raw Gamma CSV and partitioned trade ticks (gitignored audit trails).
+- `scripts/`: Seven pipeline scripts for fetching, normalizing, aggregating, and enriching.
+- `notebooks/explore_tennis.py`: Interactive marimo explorer for matches, odds curves, player bios, and bookmaker benchmarks.
+- `AGENTS.md`: Architecture, non-negotiable invariants, API traps, and the validation checklist.
+
+---
+
+## Next step
+
+Run the notebook explorer and inspect a match odds curve (under 1 minute):
 
 ```bash
-# 2024 French Open — 390 trades
-curl "https://data-api.polymarket.com/trades?market=0x...&limit=500"
+.venv/bin/marimo edit notebooks/explore_tennis.py --mcp --no-token --port 2718
 ```
-
-⚠️ The CLOB `/prices-history` endpoint returns **no points for closed markets**,
-so reconstruct historical prices from `data-api /trades` instead.
-
----
-
-## Things to know before analysing
-
-- **Three formats exist.** Polymarket changed its records over time; the `era`
-  column marks them:
-  - `pre_match_launch` (before 2025-08-24) — mostly tournament markets, plus a
-    2024 US Open batch. No player attributes.
-  - `match_launch` (2025-08-24 → 2025-12-31) — head-to-head matches begin.
-  - `full_metadata` (2026-01-01 onward) — full tour and tournament data.
-- **Player names switch format on 2026-02-26.** Before that date outcomes are
-  surnames (`Shelton`); after, full names (`Ben Shelton`). Earlier rows are
-  rewritten to the full-name form so both eras are directly comparable.
-- **`void` matches are kept.** 1,179 matches were cancelled or never resolved;
-  they have `status = "void"` and an empty `winner`. Filter them out with
-  `df[df.status == "resolved"]`.
-- **Some names are teams, not players.** A few US college matches are tagged as
-  tennis upstream and use team names (`Furman` vs `Campbell`), and Davis Cup
-  rows use countries (`Spain` vs `Germany`). Doubles pairs stay as one value.
-- **`liquidity` and `volume_24hr` are live-only fields** and are near-empty for
-  closed matches. Don't read them as history.
-
----
-
-## How it works
-
-1. **Enumerate** every `tennis`-tagged event. Deep pagination requires
-   Polymarket's keyset endpoint — the standard one refuses to go past ~5,000
-   events.
-2. **Hydrate** each event's full record in batches of 100.
-3. **Reconcile** old and new formats: expand surnames to full names, infer tour
-   and tournament, back-fill players from Polymarket's public directory, and
-   record the source of everything.
-4. **Write** one CSV and one Parquet.
-
-Building on the codebase? See **[AGENTS.md](AGENTS.md)** for architecture, API
-traps, known pitfalls, and the validation checklist.
-
----
-
-## Files
-
-| Path | What it is |
-|---|---|
-| `tennis_events_normalized.parquet` | **the dataset** — use this |
-| `tennis_events_normalized.csv` | same data as CSV |
-| `data/tennis_events_raw.csv` | untouched API export (138 MB, all 42,384 events) |
-| `teams_directory.csv` | Polymarket's player directory snapshot |
-| `snapshot_teams.py` | fetches the player directory |
-| `fetch_tennis_events.py` | collects events from the API |
-| `normalize_tennis_events.py` | cleans and reconciles them |
-| `AGENTS.md` | contributor/agent documentation |
-
-## Requirements
-
-Python 3.14 with `requests`, `pandas`, `pyarrow` (`uv` recommended; system
-Python is externally managed). No API key is needed — Polymarket's market data
-is public.
